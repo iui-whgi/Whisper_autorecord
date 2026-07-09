@@ -14,6 +14,21 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal, QUrl
 from PyQt6.QtGui import QFont, QMouseEvent
 
 try:
+    from AppKit import (
+        NSEvent,
+        NSEventMaskFlagsChanged,
+        NSEventMaskKeyDown,
+        NSEventModifierFlagOption,
+    )
+    from ApplicationServices import (
+        AXIsProcessTrustedWithOptions,
+        kAXTrustedCheckOptionPrompt,
+    )
+    _APPKIT = True
+except ImportError:
+    _APPKIT = False
+
+try:
     from pynput import keyboard as _kb
 except ImportError:
     _kb = None
@@ -278,11 +293,17 @@ class MainWindow(QMainWindow):
         root.addWidget(self.scroll)
 
         # ── global hotkey: ⌥ Option 단독 탭으로 녹음 토글 ──
+        # NSEvent 모니터 방식: CGEventTap과 달리 시스템 타임아웃으로
+        # 비활성화되지 않으며, 손쉬운 사용 권한만 있으면 다른 앱에
+        # 포커스가 있어도 동작한다. pynput은 AppKit이 없을 때의 폴백.
         self.option_tapped.connect(self.toggle)
         self._hotkey_listener = None
-        if _kb is not None:
-            self._opt_down = False
-            self._opt_combo = False
+        self._ns_monitors = []
+        self._opt_down = False
+        self._opt_combo = False
+        if _APPKIT:
+            self._setup_ns_hotkey()
+        elif _kb is not None:
             try:
                 self._hotkey_listener = _kb.Listener(
                     on_press=self._on_global_press,
@@ -292,6 +313,50 @@ class MainWindow(QMainWindow):
                 self._hotkey_listener.start()
             except Exception:
                 self._hotkey_listener = None
+
+    def _setup_ns_hotkey(self):
+        trusted = AXIsProcessTrustedWithOptions(
+            {kAXTrustedCheckOptionPrompt: True}
+        )
+        if not trusted:
+            self.status.setText(
+                "⚠️ 전역 단축키를 쓰려면: 시스템 설정 → 개인정보 보호 및 보안 → "
+                "손쉬운 사용에서 Whisper(또는 python3.13)를 켠 뒤 앱을 재시작하세요"
+            )
+
+        def on_flags(event):
+            opt = bool(event.modifierFlags() & NSEventModifierFlagOption)
+            if opt and not self._opt_down:
+                self._opt_down = True
+                self._opt_combo = False
+            elif not opt and self._opt_down:
+                if not self._opt_combo:
+                    self.option_tapped.emit()
+                self._opt_down = False
+
+        def on_keydown(event):
+            if self._opt_down:
+                # Option+다른 키 조합(특수문자 입력 등)은 토글로 취급하지 않음
+                self._opt_combo = True
+
+        def on_flags_local(event):
+            on_flags(event)
+            return event
+
+        def on_keydown_local(event):
+            on_keydown(event)
+            return event
+
+        self._ns_monitors = [
+            NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+                NSEventMaskFlagsChanged, on_flags),
+            NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+                NSEventMaskKeyDown, on_keydown),
+            NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+                NSEventMaskFlagsChanged, on_flags_local),
+            NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+                NSEventMaskKeyDown, on_keydown_local),
+        ]
 
     # ── global hotkey (pynput 스레드에서 호출됨) ──────
 
